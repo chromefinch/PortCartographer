@@ -13,6 +13,11 @@ NMAP_NSE_SCRIPTS = "dns-nsec-enum,dns-nsec3-enum,dns-nsid,dns-recursion,dns-serv
 NMAP_TOP_UDP_PORTS = "100"
 NMAP_QUICK_SCAN_PORTS_ARG = "-p-" # Default for the --nmap-ports argument and the prompt
 
+# RustScan (replaces the initial nmap TCP quick scan)
+RUSTSCAN_TIMEOUT_MS = "1500" # Per-port timeout before a port is assumed closed
+RUSTSCAN_BATCH_SIZE = "4500" # Parallel connection batch size (default)
+RUSTSCAN_GREPPABLE_RE = re.compile(r"\->\s*\[([0-9,\s]*)\]")
+
 # Nikto
 NIKTO_MAXTIME = "3m"
 
@@ -27,6 +32,9 @@ FEROXBUSTER_THREADS = "50" # Adjusted from 100 to be slightly less aggressive by
 
 # WhatWeb
 WHATWEB_AGGRESSION = "3"
+
+# WPProbe (fast WP plugin/theme/vulnerability scanner via REST API enumeration)
+WPPROBE_MODE = "stealthy" # stealthy | bruteforce | hybrid (default stealthy = low noise, 5000+ plugins)
 
 # WPScan
 WPSCAN_API_TOKEN = "" # Add your wpscan.com API token here for full vulnerability data
@@ -97,23 +105,91 @@ def create_dir(path):
 
 # --- Scan Functions ---
 
-def nmap_quick_scan(target_ip, target_name, scans_dir, nmap_ports_arg_to_use):
-    """Runs Nmap quick scan to find open TCP ports."""
-    print_header(f"Starting Nmap Quick Scan on {target_ip} with ports: {nmap_ports_arg_to_use}")
+def rustscan_parse_ports_arg(nmap_ports_arg_to_use):
+    """Translate an nmap-style port argument into rustscan CLI flags.
+
+    Handles the common nmap forms the user can pass to --nmap-ports:
+      "-p-" / "--top-ports 100" -> -r 1-65535 (full range)
+      "-p80,443" / "-p 80,443"  -> -p 80,443 (explicit list)
+      "-p1-1000" / "-p 1-1000"  -> -p 1,2,...,1000 (expanded range)
+    Returns a list of rustscan argv tokens (excluding the address).
+
+    rustscan's --top is hardwired to the top 1000 ports and rejects a count, so it
+    cannot express nmap's --top-ports N. The faithful equivalent of "-p-" and
+    "--top-ports N" is a full port range (1-65535), which guarantees any
+    requested top-N is included.
+    """
+    arg = nmap_ports_arg_to_use.strip()
+
+    # Bare rustscan flag (e.g. "-p80,443", "-r1-1000") or bare "--top" -> use as-is.
+    if arg == "--top":
+        return ["--top"]
+    if arg.startswith("-r"):
+        # A leading -r range (e.g. "-r1-1000"); keep the range, let the loop below
+        # expand it into a single --ports list.
+        arg = arg[2:]
+    elif arg.startswith("-p"):
+        arg = arg[2:]
+    elif arg.startswith("--ports"):
+        arg = arg[len("--ports"):]
+    arg = arg.strip()
+
+    # nmap "-p-" (all ports) and "--top-ports N" -> full TCP range 1-65535.
+    if re.match(r"^--top-ports\b", arg) or arg in ("-", "0"):
+        return ["-r", "1-65535"]
+
+    # RustScan's --ports and --range flags are mutually exclusive, so expand every
+    # specifier (single port or range) into one comma-separated --ports list.
+    ports = []
+    for spec in arg.split(","):
+        spec = spec.strip()
+        if not spec:
+            continue
+        if "-" in spec:
+            start, _, end = spec.partition("-")
+            try:
+                ports.extend(range(int(start), int(end) + 1))
+                continue
+            except ValueError:
+                # Malformed range -> fall back to treating it as a literal token.
+                ports.append(spec)
+                continue
+        ports.append(spec)
+
+    if ports:
+        return ["-p", ",".join(str(p) for p in ports)]
+    return []
+
+def rustscan_quick_scan(target_ip, target_name, scans_dir, nmap_ports_arg_to_use):
+    """Runs RustScan to find open TCP ports (replaces the initial nmap quick scan).
+
+    Returns a list of open TCP port strings, matching the previous nmap_quick_scan
+    return format so the downstream nmap deep/scripts/UDP scans are unaffected.
+    """
+    print_header(f"Starting RustScan Quick Scan on {target_ip} with ports: {nmap_ports_arg_to_use}")
     nmap_dir = os.path.join(scans_dir, "nmap")
     create_dir(nmap_dir)
-    # Base name for -oA output (Nmap will append .nmap, .gnmap, .xml)
     base_oA_path = os.path.join(nmap_dir, f"quickNmap_{target_name}")
-    log_output_file = base_oA_path + ".txt" 
-    # Break nmap_ports_arg_to_use into a list and combine it with the rest of the command
-    command = ["nmap", "-sS", "-n", "-Pn", "--min-rate", "5000", target_ip] + nmap_ports_arg_to_use.split() + ["-oA", base_oA_path]
-    stdout, _ = run_command(command, log_output_file) 
+    log_output_file = base_oA_path + ".txt"
+
+    rustscan_args = rustscan_parse_ports_arg(nmap_ports_arg_to_use)
+    command = (
+        ["rustscan", "-a", target_ip, "-t", RUSTSCAN_TIMEOUT_MS, "-b", RUSTSCAN_BATCH_SIZE,
+         "--greppable", "--no-banner"] + rustscan_args
+    )
+    stdout, _ = run_command(command, log_output_file)
+
     open_ports = []
-    if stdout: 
+    if stdout:
         for line in stdout.splitlines():
-            match = re.search(r"^(\d+)/tcp\s+open", line)
+            match = RUSTSCAN_GREPPABLE_RE.search(line)
             if match:
-                open_ports.append(match.group(1))
+                for port in match.group(1).split(","):
+                    port = port.strip()
+                    if port:
+                        open_ports.append(port)
+    # De-duplicate while preserving order.
+    open_ports = list(dict.fromkeys(open_ports))
     if open_ports:
         print_success(f"Open TCP ports found: {', '.join(open_ports)}")
     else:
@@ -205,27 +281,28 @@ def hakrawler_scan(protocol, host, port, target_name, web_scans_dir):
         print_error(f"Error running Hakrawler on {url_to_crawl}: {e}")
 
 def nikto_scan(protocol, host, port, target_name, web_scans_dir):
-    """Runs Nikto scan."""
+    """Runs Nikto scan.
+
+    Nikto uses long flag names (-host, -port, -output, -maxtime, -ask, -Format, -ssl);
+    the short -h/-p/-o forms are not recognised and cause the scan to silently do nothing.
+    """
     print_info(f"Running Nikto on {protocol}://{host}:{port}")
     output_file = os.path.join(web_scans_dir, f"nikto_{protocol}_{port}_{target_name}.txt")
-    command = ["nikto", "-h", host, "-p", port, "-maxtime", NIKTO_MAXTIME, "-ask", "no", "-Format", "txt", "-o", "-"]
+    command = ["nikto", "-host", host, "-port", port, "-maxtime", NIKTO_MAXTIME,
+               "-ask", "no", "-Format", "txt", "-output", output_file]
     if protocol == "https":
         command.append("-ssl")
     try:
         print_info(f"Running: {' '.join(command)}")
         process = subprocess.run(command, capture_output=True, text=True, check=False)
-        with open(output_file, "w") as f:
-            f.write(f"Command: {' '.join(command)}\n")
+        with open(output_file, "a") as f:
+            f.write(f"\nCommand: {' '.join(command)}\n")
             f.write(f"Timestamp: {datetime.now().isoformat()}\n")
-            f.write("--- STDOUT ---\n")
-            f.write(process.stdout) 
-            if process.stderr: 
-                f.write("\n--- STDERR ---\n")
+            if process.stderr:
+                f.write("--- STDERR ---\n")
                 f.write(process.stderr)
-        if "0 host(s) tested" in process.stdout or process.returncode != 0 : 
+        if "0 host(s) tested" in process.stdout or process.returncode != 0:
             print_warning(f"Nikto on {protocol}://{host}:{port} reported no hosts tested or an error. Check {output_file}.")
-            if os.path.getsize(output_file) < 200 : 
-                 pass 
         else:
             print_success(f"Nikto on {protocol}://{host}:{port} done. Output: {output_file}")
     except FileNotFoundError:
@@ -304,6 +381,20 @@ def whatweb_scan(protocol, host, port, target_name, web_scans_dir):
     command = ["whatweb", "-a", WHATWEB_AGGRESSION, "-v", "--color=never", "--no-error", url]
     run_command(command, output_file)
     return output_file 
+
+def wpprobe_scan(protocol, host, port, target_name, web_scans_dir):
+    """Runs WPProbe WordPress plugin/theme/vulnerability scan.
+
+    Scans the discovered web service for WordPress plugins, themes, and mapped CVEs
+    via REST API enumeration (stealthy mode by default). Output is JSON for structured
+    parsing, saved alongside the other web scans.
+    """
+    url = f"{protocol}://{host}:{port}"
+    print_info(f"Running WPProbe on {url}")
+    output_file = os.path.join(web_scans_dir, f"wpprobe_{protocol}_{port}_{target_name}.json")
+    command = ["wpprobe", "scan", "-u", url, "--mode", WPPROBE_MODE, "-o", output_file]
+    run_command(command, output_file)
+    return output_file
 
 def wpscan_scan(protocol, host, port, target_name, web_scans_dir, api_token):
     """Runs WPScan."""
@@ -563,20 +654,20 @@ def main():
         f.write(f"Hostname: {hostname}\n")
         f.write(f"Assumed OS for Feroxbuster: {os_type}\n\n")
 
-    # Determine Nmap ports for quick scan (interactive prompt)
+    # Determine ports for the initial RustScan quick scan (interactive prompt)
     nmap_ports_default_for_prompt = args.nmap_ports 
     prompt_message = (
-        f"Enter Nmap port argument for initial quick scan (e.g., '-p80,443', '--top-ports 100').\n"
+        f"Enter port argument for initial RustScan quick scan (e.g., '-p80,443', '-r1-1000', '--top' for top 1000 ports).\n"
         f"Default: [{nmap_ports_default_for_prompt}]: "
     )
     user_input_nmap_ports = input(prompt_message).strip()
     
     final_nmap_ports_to_use = user_input_nmap_ports if user_input_nmap_ports else nmap_ports_default_for_prompt
 
-    open_tcp_ports = nmap_quick_scan(target_ip, target_name, scans_dir, final_nmap_ports_to_use)
+    open_tcp_ports = rustscan_quick_scan(target_ip, target_name, scans_dir, final_nmap_ports_to_use)
     
     if not open_tcp_ports:
-        print_error("No open TCP ports found by Nmap quick scan. Further TCP-based scans will be limited or skipped.")
+        print_error("No open TCP ports found by RustScan quick scan. Further TCP-based scans will be limited or skipped.")
         nmap_udp_scan(target_ip, target_name, scans_dir) # Run UDP scan even if no TCP ports
         print_header("Enumeration finished due to no open TCP ports.")
         return
@@ -606,6 +697,8 @@ def main():
             whatweb_output_file_path = whatweb_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
             if whatweb_output_file_path: 
                  check_wordpress_and_run_wpscan(whatweb_output_file_path, protocol, hostname, port, target_name, web_protocol_scans_dir, wpscan_api_token)
+            
+            wpprobe_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
             
             wordlist, extensions = "", ""
             if os_type == "Linux":
