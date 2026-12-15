@@ -46,15 +46,17 @@ $ ./PortCartographer.sh -h
 
 ## Requirements
 ```
-ping
+rustscan
 nmap
-gobuster
-feroxbuster
 nikto
-curl
-enum4linux
 whatweb
+wpprobe
+wpscan
+feroxbuster
 hakrawler
+enum4linux
+smbmap
+curl
 wget
 ```
 
