@@ -5,6 +5,7 @@ import os
 import re
 import argparse
 import shutil
+import time
 from datetime import datetime
 
 # --- Configuration ---
@@ -22,13 +23,57 @@ RUSTSCAN_GREPPABLE_RE = re.compile(r"\->\s*\[([0-9,\s]*)\]")
 NIKTO_MAXTIME = "3m"
 
 # Feroxbuster (sensible defaults, assuming Seclists installation)
-FEROXBUSTER_WORDLIST_LINUX = "/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-small.txt"
+# SECLISTS_ROOT is the base directory of the SecLists repo; the CLI flag --seclists-root
+# overrides it at runtime. Wordlist filenames below are relative to SECLISTS_ROOT and
+# must match your local SecLists checkout (Kali ships them unprefixed; other installs
+# may use the DirBuster-2007_ prefixed names).
+SECLISTS_ROOT = "/usr/share/seclists"
+FEROXBUSTER_WORDLIST_LINUX = os.path.join(SECLISTS_ROOT, "Discovery/Web-Content/directory-list-2.3-small.txt")
 FEROXBUSTER_EXTENSIONS_LINUX = "php,html,txt,pdf,sh"
-FEROXBUSTER_WORDLIST_WINDOWS = "/usr/share/seclists/Discovery/Web-Content/raft-small-words-lowercase.txt"
+FEROXBUSTER_WORDLIST_WINDOWS = os.path.join(SECLISTS_ROOT, "Discovery/Web-Content/raft-small-words-lowercase.txt")
 FEROXBUSTER_EXTENSIONS_WINDOWS = "php,html,asp,aspx,jsp,pdf,wsdl"
-FEROXBUSTER_WORDLIST_UNKNOWN = "/usr/share/seclists/Discovery/Web-Content/directory-list-2.3-medium.txt" # Using medium for unknown
+FEROXBUSTER_WORDLIST_UNKNOWN = os.path.join(SECLISTS_ROOT, "Discovery/Web-Content/directory-list-2.3-medium.txt") # Using medium for unknown
 FEROXBUSTER_EXTENSIONS_UNKNOWN = "php,html,txt,asp,aspx,jsp,pdf,wsdl,asmx"
 FEROXBUSTER_THREADS = "50" # Adjusted from 100 to be slightly less aggressive by default
+
+def resolve_wordlist(seclists_root, filename, alt_filenames=None):
+    """Resolve a SecLists wordlist path, tolerating different install naming.
+
+    SecLists ships directory lists either unprefixed (Kali: 'directory-list-2.3-small.txt')
+    or with a 'DirBuster-2007_' prefix (some other installs). This checks the primary
+    filename first, then any alternates, and returns the first that exists. Returns the
+    requested path unchanged if none are found (caller reports the missing file).
+    """
+    candidates = [filename] + (alt_filenames or [])
+    for name in candidates:
+        candidate = os.path.join(seclists_root, name)
+        if os.path.exists(candidate):
+            return candidate
+    return filename
+
+def feroxbuster_wordlist(seclists_root, os_type):
+    """Return (wordlist_path, extensions) for the chosen OS, resolving SecLists naming."""
+    if os_type == "Linux":
+        path = resolve_wordlist(
+            seclists_root,
+            "Discovery/Web-Content/directory-list-2.3-small.txt",
+            ["Discovery/Web-Content/DirBuster-2007_directory-list-2.3-small.txt"],
+        )
+        return path, FEROXBUSTER_EXTENSIONS_LINUX
+    elif os_type == "Windows":
+        path = resolve_wordlist(
+            seclists_root,
+            "Discovery/Web-Content/raft-small-words-lowercase.txt",
+            ["Discovery/Web-Content/DirBuster-2007_directory-list-lowercase-2.3-small.txt"],
+        )
+        return path, FEROXBUSTER_EXTENSIONS_WINDOWS
+    else:
+        path = resolve_wordlist(
+            seclists_root,
+            "Discovery/Web-Content/directory-list-2.3-medium.txt",
+            ["Discovery/Web-Content/DirBuster-2007_directory-list-2.3-medium.txt"],
+        )
+        return path, FEROXBUSTER_EXTENSIONS_UNKNOWN
 
 # WhatWeb
 WHATWEB_AGGRESSION = "3"
@@ -432,6 +477,111 @@ def check_wordpress_and_run_wpscan(whatweb_output_file, protocol, host, port, ta
     except Exception as e:
         print_error(f"Error reading or parsing WhatWeb output {whatweb_output_file} for WPScan check: {e}")
 
+def tmux_available():
+    """Returns True if the tmux binary is on PATH."""
+    try:
+        subprocess.run(["tmux", "-V"], capture_output=True, check=True)
+        return True
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return False
+
+def tmux_cmd(*args):
+    """Builds a tmux argv, pinning it to the socket of the session we're running in.
+
+    When the script runs INSIDE a tmux session, $TMUX is set to "<socket>,<pane>,<win>".
+    If we omit -S, tmux talks to the default socket and silently creates a SECOND
+    server the user can't see or attach to. Pinning -S to $TMUX's socket keeps every
+    command on the user's server. Outside tmux, $TMUX is unset and -S is omitted.
+    """
+    tmux_env = os.environ.get("TMUX")
+    if tmux_env:
+        socket = tmux_env.split(",", 1)[0]
+        return ["tmux", "-S", socket, *args]
+    return ["tmux", *args]
+
+def run_feroxbuster_tasks_in_tmux(tasks, target_name):
+    """Launches queued Feroxbuster commands automatically in a tmux session.
+
+    Creates a dedicated session (one window per task) so all scans run in parallel
+    and can be watched by attaching. Returns the session name, or None if tmux is
+    unavailable (caller falls back to the manual print-and-prompt path).
+    """
+    if not tmux_available():
+        print_warning("tmux not found. Falling back to manual Feroxbuster launch.")
+        return None
+
+    # tmux session names must be unique per target; sanitize the name.
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", target_name)[:40]
+    session = f"ferox_{safe_name}"
+
+    print_header(f"Launching {len(tasks)} Feroxbuster task(s) in tmux session '{session}'")
+    # Start a fresh session with the first window; kill any stale session of the same name.
+    subprocess.run(tmux_cmd("kill-session", "-t", session), capture_output=True)
+    subprocess.run(tmux_cmd("new-session", "-d", "-s", session, "-n", "f0"), check=True)
+
+    for index, task in enumerate(tasks):
+        cmd = task['command_str']
+        window = f"{session}:f{index}"
+        # Create additional windows (the first already exists); then send the command.
+        # new-window's -t must target the SESSION (trailing colon), not the not-yet-existing window.
+        if index > 0:
+            subprocess.run(tmux_cmd("new-window", "-t", f"{session}:", "-n", f"f{index}"), check=True)
+        subprocess.run(tmux_cmd("send-keys", "-t", window, cmd, "Enter"), check=True)
+
+    print_success("All Feroxbuster tasks launched. Attach with: sudo tmux attach -t " + session)
+    # Useful tmux shortcuts once attached (prefix is Ctrl-b):
+    print_info("  Ctrl-b w : window list (pick a feroxbuster task)\n"
+               "  Ctrl-b n : next window\n"
+               "  Ctrl-b p : previous window\n"
+               "  Ctrl-b d : detach (leave the session running)")
+    return session
+
+def _pane_is_idle(pane_pid):
+    """Returns True if the pane's shell has no foreground child process (idle).
+
+    Uses `pgrep -P <pane_pid>`: while a command runs in the pane, it is a child of
+    the pane's shell; when it exits, the child list empties and the pane is idle.
+    """
+    try:
+        children = subprocess.run(
+            ["pgrep", "-P", str(pane_pid)], capture_output=True, text=True, check=False
+        )
+        return children.stdout.strip() == ""
+    except (FileNotFoundError, Exception):
+        return False
+
+def wait_for_tmux_session(session, poll_interval=5, timeout=3600):
+    """Waits until every window in the tmux session is idle.
+
+    Returns True when all windows are idle, False on timeout.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        windows = subprocess.run(
+            tmux_cmd("list-windows", "-t", session, "-F", "#{window_index}"),
+            capture_output=True, text=True, check=False
+        )
+        all_idle = True
+        for line in windows.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            window_index = line.split()[0]
+            pane_pid = subprocess.run(
+                tmux_cmd("list-panes", "-t", f"{session}:{window_index}", "-F", "#{pane_pid}"),
+                capture_output=True, text=True, check=False
+            )
+            pane_pid = pane_pid.stdout.strip()
+            if not pane_pid:
+                continue
+            if not _pane_is_idle(int(pane_pid)):
+                all_idle = False
+                break
+        if all_idle:
+            return True
+        time.sleep(poll_interval)
+    return False
+
 def process_feroxbuster_output_and_verb_enum(protocol, host, port, target_name, scans_dir, ferox_output_filepath):
     """Reads Feroxbuster output, performs verb enumeration, and saves summaries."""
     print_header(f"Processing Feroxbuster Output & Verb Enumeration for {protocol}://{host}:{port}")
@@ -629,11 +779,13 @@ def main():
     parser.add_argument("-O", "--os", choices=["Linux", "Windows", "Unknown"], default="Unknown", help="Specify OS type for Feroxbuster wordlists.")
     parser.add_argument("--nmap-ports", default=NMAP_QUICK_SCAN_PORTS_ARG, help=f"Nmap port argument for initial quick scan (e.g., '-p80,443', '--top-ports 100'). Default: '{NMAP_QUICK_SCAN_PORTS_ARG}'")
     parser.add_argument("--wpscan-api-token", default=WPSCAN_API_TOKEN, help="WPScan API token from wpscan.com for vulnerability data.")
+    parser.add_argument("--seclists-root", default=SECLISTS_ROOT, help=f"Base directory of the SecLists repo (wordlist filenames are relative to this). Default: '{SECLISTS_ROOT}'")
 
     args = parser.parse_args()
 
     target_ip = args.target_ip
     target_name = args.target_name
+    args.seclists_root = os.path.abspath(args.seclists_root)
     hostname = args.hostname if args.hostname else target_ip
     os_type = args.os
     wpscan_api_token = args.wpscan_api_token 
@@ -700,16 +852,7 @@ def main():
             
             wpprobe_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
             
-            wordlist, extensions = "", ""
-            if os_type == "Linux":
-                wordlist = FEROXBUSTER_WORDLIST_LINUX
-                extensions = FEROXBUSTER_EXTENSIONS_LINUX
-            elif os_type == "Windows":
-                wordlist = FEROXBUSTER_WORDLIST_WINDOWS
-                extensions = FEROXBUSTER_EXTENSIONS_WINDOWS
-            else: 
-                wordlist = FEROXBUSTER_WORDLIST_UNKNOWN
-                extensions = FEROXBUSTER_EXTENSIONS_UNKNOWN
+            wordlist, extensions = feroxbuster_wordlist(args.seclists_root, os_type)
 
             if not os.path.exists(wordlist):
                 print_error(f"Feroxbuster wordlist not found: {wordlist}. Skipping Feroxbuster for {protocol}://{hostname}:{port}.")
@@ -752,22 +895,33 @@ def main():
     else:
         print_info("FTP port (21) not found in quick scan. Skipping FTP clone.")
 
-    # Prompt for Feroxbuster commands if any are queued
+    # Launch Feroxbuster tasks automatically (tmux) or fall back to manual copy-paste.
+    feroxbuster_session = None
     if feroxbuster_tasks_to_prompt:
-        print_warning("\n--- FEROXBUSTER ACTION REQUIRED ---")
-        print_info("Please run the following Feroxbuster command(s) in SEPARATE terminal(s) or use feroxBuilder.py later:")
-        for task in feroxbuster_tasks_to_prompt:
-            print(f"\n{TermColors.BOLD}{task['command_str']}{TermColors.ENDC}")
-            print_info(f"This command is configured to save its output to: {TermColors.UNDERLINE}{task['output_filepath']}{TermColors.ENDC}")
+        feroxbuster_session = run_feroxbuster_tasks_in_tmux(feroxbuster_tasks_to_prompt, target_name)
+        if feroxbuster_session is None:
+            # tmux unavailable: show the commands for manual copy-paste.
+            print_warning("\n--- FEROXBUSTER ACTION REQUIRED (manual) ---")
+            print_info("tmux not available. Run the following Feroxbuster command(s) in SEPARATE terminal(s) or use feroxBuilder.py later:")
+            for task in feroxbuster_tasks_to_prompt:
+                print(f"\n{TermColors.BOLD}{task['command_str']}{TermColors.ENDC}")
+                print_info(f"This command is configured to save its output to: {TermColors.UNDERLINE}{task['output_filepath']}{TermColors.ENDC}")
+            input(f"\n{TermColors.WARNING}Press Enter here AFTER all Feroxbuster commands have finished and their output files are saved.{TermColors.ENDC}")
+        else:
+            print_info("Waiting for Feroxbuster tasks to finish (auto-detected via tmux)...")
     else:
         print_info("No Feroxbuster tasks to run based on initial web service discovery.")
 
-    # Run Nmap UDP Scan (runs after Feroxbuster commands are displayed, before user is prompted to confirm Ferox completion)
+    # Run Nmap UDP Scan (runs while Feroxbuster tasks are in flight)
     nmap_udp_scan(target_ip, target_name, scans_dir)
 
-    # Wait for Feroxbuster completion and process outputs if tasks were prompted
+    # Wait for Feroxbuster completion (auto-detected when launched via tmux) and process outputs.
     if feroxbuster_tasks_to_prompt:
-        input(f"\n{TermColors.WARNING}Press Enter here AFTER ALL displayed Feroxbuster commands have finished and their output files are saved.{TermColors.ENDC}")
+        if feroxbuster_session is not None:
+            if wait_for_tmux_session(feroxbuster_session):
+                print_success("All Feroxbuster tasks finished.")
+            else:
+                print_warning("Timed out waiting for Feroxbuster tasks; processing whatever output exists.")
         for task in feroxbuster_tasks_to_prompt:
             process_feroxbuster_output_and_verb_enum(
                 task['protocol'], task['host'], task['port'], task['target_name'], 
