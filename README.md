@@ -23,6 +23,16 @@ sudo python3 PortCartographer.py -H portal.corp.htb --nmap-ports "-p80,443,445" 
 python3 -m unittest discover -p 'test_*.py' -v
 ```
 
+### Quick `tmux` Cheat Sheet (for Feroxbuster windows)
+```bash
+sudo tmux attach -t ferox_<target_name>
+```
+Once attached (prefix is **`Ctrl-b`**):
+- **`Ctrl-b w`** — Window list (pick a Feroxbuster task)
+- **`Ctrl-b n`** / **`Ctrl-b p`** — Next / previous window
+- **`Ctrl-b d`** — Detach (leave scans running)
+- **`Ctrl-b [`** — Scroll / copy mode (arrows or `PgUp`/`PgDn`, `q` to exit)
+
 ---
 
 # PortCartographer.sh (Legacy Bash Version)
