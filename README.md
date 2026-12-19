@@ -1,4 +1,31 @@
-# PortCartographer.sh
+# PortCartographer (Python — OSCP-Safe Edition)
+
+`PortCartographer.py` is an OSCP-exam-safe, strictly read-only enumeration wrapper (no automated exploitation, no remote command execution).
+
+### Key Capabilities
+- **Fast Discovery:** RustScan TCP sweep → Nmap `-A` deep scan → **service-targeted** OSCP-safe NSE scripts (skips irrelevant/invasive scripts) + two-stage fast UDP sweep (`--top-ports=20 --max-retries 1`, then `-sV -sC` only on confirmed `open` UDP ports).
+- **Parallel Web Recon:** Auto-infers `-O Auto` (`Windows` vs `Linux`) from Nmap `-A` for Feroxbuster wordlists, detects virtual hostnames from TLS cert CN/SANs & `Location:` redirects, and launches Feroxbuster in a `tmux` session immediately so it runs in parallel with NSE, Hakrawler, Nikto, WhatWeb, gated WPScan/WPProbe, SMB/AD, NFS, FTP, and UDP.
+- **Read-Only Service Modules:** `enum4linux-ng` (fallback `enum4linux`), read-only `smbmap` (no `-x`), NetExec/CrackMapExec SMB banner (`domain` & `signing`), anonymous `ldapsearch` rootDSE + base DN, `dig axfr`, `showmount -e` (NFS), `snmpwalk -v2c -c public` (UDP 161), and anonymous FTP mirror.
+- **Obsidian/CherryTree Triage Sheet:** Generates `<target_name>/summary_<target_name>.md` with open TCP/UDP ports, inferred OS, AD metadata, `/etc/hosts` vhost snippet, Feroxbuster `200`/`301`/`302`/`401`/`403` highlights, and tailored copy-paste OSCP follow-up commands.
+
+### Usage
+```bash
+# Standard interactive run (auto-infers Windows/Linux wordlists)
+sudo python3 PortCartographer.py 10.10.10.10 target_box
+
+# Non-interactive parallel-friendly run (great for kicking off multiple exam boxes)
+sudo python3 PortCartographer.py -y 10.10.10.10 target_box
+
+# With a discovered virtual host / FQDN and explicit port list (also skips prompt)
+sudo python3 PortCartographer.py -H portal.corp.htb --nmap-ports "-p80,443,445" 10.10.10.10 target_box
+
+# Run offline unit tests
+python3 -m unittest discover -p 'test_*.py' -v
+```
+
+---
+
+# PortCartographer.sh (Legacy Bash Version)
 rip of C4l1b4n work with some additions 
 
 

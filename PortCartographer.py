@@ -7,11 +7,48 @@ import argparse
 import shutil
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 
 # --- Configuration ---
-# Nmap
-NMAP_NSE_SCRIPTS = "dns-nsec-enum,dns-nsec3-enum,dns-nsid,dns-recursion,dns-service-discovery,dns-srv-enum,fcrdns,ftp-anon,ftp-bounce,ftp-libopie,ftp-syst,ftp-vuln-cve2010-4221,http-apache-negotiation,http-apache-server-status,http-aspnet-debug,http-backup-finder,http-bigip-cookie,http-cakephp-version,http-config-backup,http-cookie-flags,http-devframework,http-exif-spider,http-favicon,http-frontpage-login,http-generator,http-git,http-headers,http-hp-ilo-info,http-iis-webdav-vuln,http-internal-ip-disclosure,http-jsonp-detection,http-mcmp,http-ntlm-info,http-passwd,http-php-version,http-qnap-nas-info,http-sap-netweaver-leak,http-security-headers,http-server-header,http-svn-info,http-trane-info,http-userdir-enum,http-vlcstreamer-ls,http-vuln-cve2010-0738,http-vuln-cve2011-3368,http-vuln-cve2014-2126,http-vuln-cve2014-2127,http-vuln-cve2014-2128,http-vuln-cve2014-2129,http-vuln-cve2015-1427,http-vuln-cve2015-1635,http-vuln-cve2017-1001000,http-vuln-misfortune-cookie,http-webdav-scan,http-wordpress-enum,http-wordpress-users,https-redirect,imap-capabilities,imap-ntlm-info,ip-https-discover,membase-http-info,msrpc-enum,mysql-audit,mysql-databases,mysql-empty-password,mysql-info,mysql-users,mysql-variables,mysql-vuln-cve2012-2122,nfs-ls,nfs-showmount,nfs-statfs,pop3-capabilities,pop3-ntlm-info,pptp-version,rdp-ntlm-info,rdp-vuln-ms12-020,realvnc-auth-bypass,riak-http-info,rmi-vuln-classloader,rpc-grind,rpcinfo,smb-enum-domains,smb-enum-groups,smb-enum-processes,smb-enum-services,smb-enum-sessions,smb-enum-shares,smb-enum-users,smb-mbenum,smb-os-discovery,smb-print-text,smb-protocols,smb-security-mode,smb-vuln-cve-2017-7494,smb-vuln-ms10-061,smb-vuln-ms17-010,smb2-capabilities,smb2-security-mode,smb2-vuln-uptime,smtp-commands,smtp-ntlm-info,smtp-vuln-cve2011-1720,smtp-vuln-cve2011-1764,ssh-auth-methods,sshv1,ssl-ccs-injection,ssl-cert,ssl-heartbleed,ssl-poodle,sslv2-drown,sslv2,telnet-encryption,telnet-ntlm-info,tftp-enum,unusual-port,vnc-info,vnc-title,snmp-info,snmp-interfaces,snmp-processes,snmp-win32-services,ms-sql-info,ms-sql-empty-password,ms-sql-ntlm-info,ms-sql-tables,http-title,http-methods,http-enum"
-NMAP_TOP_UDP_PORTS = "100"
+# Nmap — OSCP-safe, read-only service-targeted NSE scripts (no invasive/exploit scripts)
+NMAP_NSE_BY_SERVICE = {
+    "http": [
+        "http-title", "http-headers", "http-methods", "http-server-header",
+        "http-generator", "http-robots.txt", "http-git", "http-svn-info",
+        "http-backup-finder", "http-config-backup", "http-apache-server-status",
+        "http-apache-negotiation", "http-cookie-flags", "http-security-headers",
+        "http-ntlm-info", "http-php-version", "http-devframework", "http-favicon",
+        "http-userdir-enum", "http-webdav-scan", "http-iis-webdav-vuln",
+        "http-internal-ip-disclosure", "http-wordpress-enum", "http-wordpress-users",
+        "https-redirect", "http-enum",
+    ],
+    "ssl": ["ssl-cert", "ssl-enum-ciphers", "ssl-date", "ssl-heartbleed", "ssl-poodle", "ssl-ccs-injection"],
+    "smb": [
+        "smb-os-discovery", "smb-protocols", "smb-security-mode", "smb2-security-mode",
+        "smb2-capabilities", "smb-enum-shares", "smb-enum-users", "smb-enum-domains",
+        "smb-enum-groups", "smb-enum-sessions", "smb-mbenum",
+        "smb-vuln-ms17-010", "smb-vuln-cve-2017-7494",
+    ],
+    "ftp": ["ftp-anon", "ftp-syst", "ftp-bounce"],
+    "ssh": ["ssh-auth-methods", "ssh2-enum-algos", "sshv1"],
+    "dns": ["dns-nsid", "dns-recursion", "dns-service-discovery", "dns-srv-enum", "dns-nsec-enum"],
+    "smtp": ["smtp-commands", "smtp-ntlm-info", "smtp-open-relay"],
+    "ldap": ["ldap-rootdse", "ldap-search"],
+    "rdp": ["rdp-ntlm-info", "rdp-enum-encryption"],
+    "mysql": ["mysql-info", "mysql-empty-password", "mysql-databases", "mysql-users", "mysql-variables"],
+    "mssql": ["ms-sql-info", "ms-sql-empty-password", "ms-sql-ntlm-info", "ms-sql-tables"],
+    "nfs": ["nfs-showmount", "nfs-ls", "nfs-statfs", "rpcinfo"],
+    "rpc": ["rpcinfo", "msrpc-enum"],
+    "snmp": ["snmp-info", "snmp-interfaces", "snmp-processes", "snmp-win32-services"],
+    "imap": ["imap-capabilities", "imap-ntlm-info"],
+    "pop3": ["pop3-capabilities", "pop3-ntlm-info"],
+    "vnc": ["vnc-info", "vnc-title"],
+    "telnet": ["telnet-encryption", "telnet-ntlm-info"],
+    "tftp": ["tftp-enum"],
+}
+# Flat fallback list (only used if deep-scan output wasn't available to match services)
+NMAP_NSE_SCRIPTS = ",".join(dict.fromkeys(s for group in NMAP_NSE_BY_SERVICE.values() for s in group))
+NMAP_TOP_UDP_PORTS = "20"
 NMAP_QUICK_SCAN_PORTS_ARG = "-p-" # Default for the --nmap-ports argument and the prompt
 
 # RustScan (replaces the initial nmap TCP quick scan)
@@ -255,28 +292,144 @@ def nmap_deep_scan(target_ip, target_name, open_ports_str, scans_dir):
     stdout, _ = run_command(command, log_output_file)
     return stdout 
 
-def nmap_scripts_scan(target_ip, target_name, open_ports_str, scans_dir):
-    """Runs Nmap NSE scripts scan."""
+def select_oscp_nse_scripts(nmap_deep_scan_output, open_ports):
+    """Select only the OSCP-safe NSE scripts relevant to discovered open ports/services
+    (avoids running ~100 irrelevant scripts against every port)."""
+    selected = []
+    seen = set()
+
+    def _add(category):
+        for s in NMAP_NSE_BY_SERVICE.get(category, []):
+            if s not in seen:
+                seen.add(s)
+                selected.append(s)
+
+    port_set = {str(p) for p in (open_ports or [])}
+    service_tokens = set()
+    for line in (nmap_deep_scan_output or "").splitlines():
+        m = re.match(r"^\d+/(?:tcp|udp)\s+open\s+(\S+)", line)
+        if m:
+            service_tokens.add(m.group(1).lower())
+    svc_blob = " ".join(service_tokens)
+
+    if any(p in port_set for p in ("80", "443", "8000", "8080", "8443", "8888")) or "http" in svc_blob:
+        _add("http")
+    if any(p in port_set for p in ("443", "8443", "636", "993", "995")) or "ssl/" in svc_blob or "https" in svc_blob:
+        _add("ssl")
+    if "139" in port_set or "445" in port_set or "microsoft-ds" in svc_blob or "netbios-ssn" in svc_blob:
+        _add("smb")
+    if "21" in port_set or "ftp" in svc_blob:
+        _add("ftp")
+    if "22" in port_set or "ssh" in svc_blob:
+        _add("ssh")
+    if "53" in port_set or "domain" in service_tokens:
+        _add("dns")
+    if any(p in port_set for p in ("25", "465", "587")) or "smtp" in svc_blob:
+        _add("smtp")
+    if any(p in port_set for p in ("389", "636", "3268", "3269")) or "ldap" in svc_blob:
+        _add("ldap")
+    if "3389" in port_set or "ms-wbt-server" in svc_blob:
+        _add("rdp")
+    if "3306" in port_set or "mysql" in svc_blob:
+        _add("mysql")
+    if "1433" in port_set or "ms-sql" in svc_blob:
+        _add("mssql")
+    if "2049" in port_set or "nfs" in svc_blob:
+        _add("nfs")
+    if "111" in port_set or "135" in port_set or "msrpc" in svc_blob or "rpcbind" in svc_blob:
+        _add("rpc")
+    if "143" in port_set or "993" in port_set or "imap" in svc_blob:
+        _add("imap")
+    if "110" in port_set or "995" in port_set or "pop3" in svc_blob:
+        _add("pop3")
+    if "5900" in port_set or "5901" in port_set or "vnc" in svc_blob:
+        _add("vnc")
+    if "23" in port_set or "telnet" in svc_blob:
+        _add("telnet")
+
+    return ",".join(selected) if selected else NMAP_NSE_SCRIPTS
+
+
+def infer_os_from_nmap(nmap_deep_scan_output, open_ports):
+    """Auto-infer 'Windows' vs 'Linux' from Nmap -A output + open ports when -O is Auto."""
+    blob = (nmap_deep_scan_output or "").lower()
+    ports = {str(p) for p in (open_ports or [])}
+
+    win_score = 0
+    lin_score = 0
+
+    if any(tok in blob for tok in ("microsoft windows", "windows server", "microsoft-iis", "msrpc", "winrm", "active directory")):
+        win_score += 3
+    if any(p in ports for p in ("135", "445", "3389", "5985", "5986", "88", "389")):
+        win_score += 2
+    if any(tok in blob for tok in ("os details: linux", "running: linux", "ubuntu", "debian", "centos", "red hat", "freebsd", "openssh", "apache httpd", "nginx")):
+        lin_score += 3
+    if "22" in ports and "135" not in ports and "3389" not in ports:
+        lin_score += 1
+
+    if win_score > lin_score and win_score >= 2:
+        return "Windows"
+    if lin_score > win_score and lin_score >= 2:
+        return "Linux"
+    return "Unknown"
+
+
+def nmap_scripts_scan(target_ip, target_name, open_ports_str, scans_dir, nmap_deep_scan_output=None, open_ports=None):
+    """Runs service-targeted OSCP-safe Nmap NSE scripts (without redundant -sV/-O already run in deep scan)."""
     if not open_ports_str:
         print_warning("No open ports to run Nmap scripts scan on.")
         return
-    print_header(f"Starting Nmap Scripts Scan on {target_ip} (Ports: {open_ports_str})")
+    scripts_to_run = select_oscp_nse_scripts(nmap_deep_scan_output, open_ports)
+    script_count = len(scripts_to_run.split(","))
+    print_header(f"Starting Nmap Targeted NSE Scan on {target_ip} ({script_count} scripts on ports: {open_ports_str})")
     nmap_dir = os.path.join(scans_dir, "nmap")
     base_oA_path = os.path.join(nmap_dir, f"nse_{target_name}")
     log_output_file = base_oA_path + ".txt"
-    
-    command = ["nmap", "-sV", "-n", "-Pn", "-O", "--script", NMAP_NSE_SCRIPTS, "-p", open_ports_str, "-oA", base_oA_path, target_ip]
+
+    command = ["nmap", "-Pn", "-n", "--script", scripts_to_run, "-p", open_ports_str, "-oA", base_oA_path, target_ip]
     run_command(command, log_output_file)
 
+
 def nmap_udp_scan(target_ip, target_name, scans_dir):
-    """Runs Nmap UDP scan."""
-    print_header(f"Starting Nmap UDP Scan on {target_ip} (Top {NMAP_TOP_UDP_PORTS} ports)")
+    """Two-stage fast OSCP UDP scan: fast top-20 discovery first (avoids 30m --version-all stalls),
+    then targeted -sV ONLY on confirmed open UDP ports. Returns list of confirmed open UDP port strings."""
+    print_header(f"Starting Fast Nmap UDP Scan on {target_ip} (Top {NMAP_TOP_UDP_PORTS} ports)")
     nmap_dir = os.path.join(scans_dir, "nmap")
+    create_dir(nmap_dir)
     base_oA_path = os.path.join(nmap_dir, f"udpNmap_{target_name}")
     log_output_file = base_oA_path + ".txt"
 
-    command = ["nmap", "-sU", f"--top-ports={NMAP_TOP_UDP_PORTS}", "--version-all", "-oA", base_oA_path, target_ip]
-    run_command(command, log_output_file)
+    command = [
+        "nmap", "-sU", "-Pn", "-n",
+        f"--top-ports={NMAP_TOP_UDP_PORTS}",
+        "--max-retries", "1",
+        "--min-rate", "500",
+        "-oA", base_oA_path, target_ip,
+    ]
+    stdout, _ = run_command(command, log_output_file)
+
+    open_udp_ports = []
+    if stdout:
+        for line in stdout.splitlines():
+            m = re.match(r"^(\d+)/udp\s+open\s+", line)
+            if m:
+                open_udp_ports.append(m.group(1))
+    open_udp_ports = list(dict.fromkeys(open_udp_ports))
+
+    if open_udp_ports:
+        udp_ports_str = ",".join(open_udp_ports)
+        print_success(f"Confirmed open UDP port(s): {udp_ports_str} — running targeted UDP version/script scan.")
+        ver_base = os.path.join(nmap_dir, f"udpDeepNmap_{target_name}")
+        ver_cmd = [
+            "nmap", "-sU", "-sV", "-sC", "-Pn", "-n",
+            "--version-intensity", "3",
+            "-p", udp_ports_str,
+            "-oA", ver_base, target_ip,
+        ]
+        run_command(ver_cmd, ver_base + ".txt")
+    else:
+        print_info("No confirmed open UDP ports found in fast top-20 sweep.")
+    return open_udp_ports
 
 def identify_web_services(nmap_deep_scan_output):
     """Parses Nmap deep scan output to identify HTTP/HTTPS services."""
@@ -430,22 +583,22 @@ def whatweb_scan(protocol, host, port, target_name, web_scans_dir):
 def wpprobe_scan(protocol, host, port, target_name, web_scans_dir):
     """Runs WPProbe WordPress plugin/theme/vulnerability scan.
 
-    Scans the discovered web service for WordPress plugins, themes, and mapped CVEs
-    via REST API enumeration (stealthy mode by default). Output is JSON for structured
-    parsing, saved alongside the other web scans.
+    Logs stdout/stderr to a separate .log file so run_command does not overwrite the -o JSON output.
     """
     url = f"{protocol}://{host}:{port}"
     print_info(f"Running WPProbe on {url}")
     output_file = os.path.join(web_scans_dir, f"wpprobe_{protocol}_{port}_{target_name}.json")
+    log_file = output_file + ".log"
     command = ["wpprobe", "scan", "-u", url, "--mode", WPPROBE_MODE, "-o", output_file]
-    run_command(command, output_file)
+    run_command(command, log_file)
     return output_file
 
 def wpscan_scan(protocol, host, port, target_name, web_scans_dir, api_token):
-    """Runs WPScan."""
+    """Runs WPScan (logs stdout/stderr separately so -o report is never overwritten)."""
     url = f"{protocol}://{host}:{port}"
     print_info(f"Running WPScan on {url}")
     output_file = os.path.join(web_scans_dir, f"wpscan_{protocol}_{port}_{target_name}.txt")
+    log_file = output_file + ".log"
     command = [
         "wpscan", "--url", url,
         "--enumerate", "vp,vt,u1-100", 
@@ -459,23 +612,24 @@ def wpscan_scan(protocol, host, port, target_name, web_scans_dir, api_token):
         command.extend(["--api-token", api_token])
     else:
         print_warning("No WPScan API token provided. Vulnerability data will be limited. Get one from wpscan.com.")
-    run_command(command, output_file)
+    run_command(command, log_file)
 
 def check_wordpress_and_run_wpscan(whatweb_output_file, protocol, host, port, target_name, web_scans_dir, wpscan_api_token):
-    """Checks WhatWeb output for WordPress and runs WPScan if detected."""
+    """Checks WhatWeb output for WordPress and runs WPScan + WPProbe only if WordPress is detected."""
     if not os.path.exists(whatweb_output_file):
-        print_warning(f"WhatWeb output file not found: {whatweb_output_file}. Skipping WPScan check for {protocol}://{host}:{port}")
+        print_warning(f"WhatWeb output file not found: {whatweb_output_file}. Skipping WP checks for {protocol}://{host}:{port}")
         return
     try:
         with open(whatweb_output_file, "r") as f:
             whatweb_content = f.read()
         if re.search(r"WordPress", whatweb_content, re.IGNORECASE):
-            print_success(f"WordPress detected by WhatWeb on {protocol}://{host}:{port}. Running WPScan.")
+            print_success(f"WordPress detected by WhatWeb on {protocol}://{host}:{port}. Running WPScan & WPProbe.")
             wpscan_scan(protocol, host, port, target_name, web_scans_dir, wpscan_api_token)
+            wpprobe_scan(protocol, host, port, target_name, web_scans_dir)
         else:
-            print_info(f"WordPress not detected by WhatWeb on {protocol}://{host}:{port}. Skipping WPScan.")
+            print_info(f"WordPress not detected by WhatWeb on {protocol}://{host}:{port}. Skipping WPScan/WPProbe.")
     except Exception as e:
-        print_error(f"Error reading or parsing WhatWeb output {whatweb_output_file} for WPScan check: {e}")
+        print_error(f"Error reading or parsing WhatWeb output {whatweb_output_file} for WordPress check: {e}")
 
 def tmux_available():
     """Returns True if the tmux binary is on PATH."""
@@ -691,24 +845,30 @@ def process_feroxbuster_output_and_verb_enum(protocol, host, port, target_name, 
         print_warning(f"No findings from Feroxbuster in {ferox_output_filepath} to create a summary file.")
 
 def enum4linux_scan(target_ip, target_name, scans_dir):
-    """Runs enum4linux if SMB/LDAP ports are open."""
-    print_header(f"Starting Enum4linux on {target_ip}")
+    """Runs enum4linux-ng (preferred on modern AD/SMB) or falls back to classic enum4linux."""
     smb_dir = os.path.join(scans_dir, "smb")
     create_dir(smb_dir)
-    output_file = os.path.join(smb_dir, f"enum4linux_{target_name}.txt")
-    command = ["enum4linux", "-a", "-M", "-l", "-d", target_ip] 
-    run_command(command, output_file)
+    if shutil.which("enum4linux-ng"):
+        print_header(f"Starting enum4linux-ng on {target_ip}")
+        out_prefix = os.path.join(smb_dir, f"enum4linux_ng_{target_name}")
+        command = ["enum4linux-ng", "-A", target_ip, "-oA", out_prefix]
+        run_command(command, out_prefix + ".log")
+    else:
+        print_header(f"Starting Enum4linux on {target_ip}")
+        output_file = os.path.join(smb_dir, f"enum4linux_{target_name}.txt")
+        command = ["enum4linux", "-a", "-M", "-l", "-d", target_ip]
+        run_command(command, output_file)
 
 def smbmap_scan(target_ip, target_name, scans_dir, port):
-    """Runs various smbmap commands against a target SMB port."""
-    print_header(f"Starting SMBMap scans on {target_ip}:{port}")
+    """Runs read-only OSCP-safe SMBMap share & file-listing checks (no -x remote exec)."""
+    print_header(f"Starting SMBMap read-only scans on {target_ip}:{port}")
     smb_dir = os.path.join(scans_dir, "smb")
     create_dir(smb_dir)
 
     commands_to_run = [
         {
             "cmd_args": ["smbmap", "-H", target_ip, "-P", str(port)],
-            "outfile_suffix": f"share-permissions_default_user_port{port}"
+            "outfile_suffix": f"share-permissions_guest_port{port}"
         },
         {
             "cmd_args": ["smbmap", "-u", "null", "-p", "", "-H", target_ip, "-P", str(port)],
@@ -716,26 +876,226 @@ def smbmap_scan(target_ip, target_name, scans_dir, port):
         },
         {
             "cmd_args": ["smbmap", "-H", target_ip, "-P", str(port), "-r"],
-            "outfile_suffix": f"list-contents_default_user_port{port}"
+            "outfile_suffix": f"list-contents_guest_port{port}"
         },
         {
             "cmd_args": ["smbmap", "-u", "null", "-p", "", "-H", target_ip, "-P", str(port), "-r"],
             "outfile_suffix": f"list-contents_null_session_port{port}"
         },
-        {
-            "cmd_args": ["smbmap", "-H", target_ip, "-P", str(port), "-x", "ipconfig /all"],
-            "outfile_suffix": f"exec-ipconfig_default_user_port{port}"
-        },
-        {
-            "cmd_args": ["smbmap", "-u", "null", "-p", "", "-H", target_ip, "-P", str(port), "-x", "ipconfig /all"],
-            "outfile_suffix": f"exec-ipconfig_null_session_port{port}"
-        }
     ]
 
     for item in commands_to_run:
         output_file = os.path.join(smb_dir, f"smbmap_{item['outfile_suffix']}_{target_name}.txt")
         run_command(item["cmd_args"], output_file)
-    print_success(f"SMBMap scans on {target_ip}:{port} completed.")
+    print_success(f"SMBMap read-only scans on {target_ip}:{port} completed.")
+
+
+def detect_vhosts(web_services, target_ip, hostname, nmap_deep_scan_output):
+    """Detect virtual hostnames from HTTP Location redirects and TLS cert CN/SANs (OSCP goldmine)."""
+    found = []
+    seen = set()
+    ip_re = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+    def _add(cand):
+        c = (cand or "").strip().strip(".").lower()
+        if c.startswith("*."):
+            c = c[2:]
+        if not c or "." not in c or ip_re.match(c) or c in (target_ip.lower(), hostname.lower(), "localhost"):
+            return
+        if re.match(r"^[a-z0-9.-]+$", c) and c not in seen:
+            seen.add(c)
+            found.append(c)
+
+    # 1. Extract CN / Subject Alternative Name DNS entries from Nmap ssl-cert output
+    if nmap_deep_scan_output:
+        for m in re.finditer(r"commonName=([A-Za-z0-9.*-]+)", nmap_deep_scan_output):
+            _add(m.group(1))
+        for m in re.finditer(r"DNS:([A-Za-z0-9.*-]+)", nmap_deep_scan_output):
+            _add(m.group(1))
+
+    # 2. Probe HTTP/HTTPS headers for Location: redirect hostnames
+    if shutil.which("curl"):
+        for port, info in (web_services or {}).items():
+            proto = info["protocol"]
+            url = f"{proto}://{hostname}:{port}"
+            try:
+                proc = subprocess.run(
+                    ["curl", "-sSik", "-I", "-m", "6", url],
+                    capture_output=True, text=True, check=False,
+                )
+                for line in proc.stdout.splitlines():
+                    if line.lower().startswith("location:"):
+                        loc = line.split(":", 1)[1].strip()
+                        parsed = urlparse(loc)
+                        if parsed.hostname:
+                            _add(parsed.hostname)
+            except Exception:
+                continue
+
+    if found:
+        print_warning(
+            f"Virtual host / domain name(s) detected: {', '.join(found)}\n"
+            f"    Add to /etc/hosts:  echo '{target_ip} {' '.join(found)}' | sudo tee -a /etc/hosts\n"
+            f"    And consider re-running web enum with:  -H {found[0]}"
+        )
+    return found
+
+
+def ad_enum_scan(target_ip, target_name, open_tcp_ports, scans_dir, detected_domains=None):
+    """OSCP-safe read-only Active Directory / LDAP / DNS zone-transfer enumeration."""
+    ad_dir = os.path.join(scans_dir, "ad")
+    create_dir(ad_dir)
+    port_set = {str(p) for p in open_tcp_ports}
+    ad_summary = {"domain": "", "signing": ""}
+
+    # 1. NetExec / CrackMapExec read-only SMB banner (OS build, domain name, SMB signing)
+    nxc_bin = shutil.which("nxc") or shutil.which("netexec") or shutil.which("crackmapexec")
+    if nxc_bin and ("445" in port_set or "139" in port_set):
+        print_header(f"Starting Read-Only SMB Banner Check ({os.path.basename(nxc_bin)}) on {target_ip}")
+        stdout, _ = run_command([nxc_bin, "smb", target_ip], os.path.join(ad_dir, f"nxc_smb_{target_name}.txt"))
+        if stdout:
+            m_dom = re.search(r"\(domain:([^)]+)\)", stdout)
+            m_sig = re.search(r"\(signing:([^)]+)\)", stdout)
+            if m_dom:
+                ad_summary["domain"] = m_dom.group(1).strip()
+            if m_sig:
+                ad_summary["signing"] = m_sig.group(1).strip()
+
+    # 2. Anonymous LDAP rootDSE + base namingContext query
+    if any(p in port_set for p in ("389", "636", "3268")) and shutil.which("ldapsearch"):
+        print_header(f"Starting Anonymous LDAP Enumeration on {target_ip}")
+        ldap_url = f"ldap://{target_ip}" if "389" in port_set else f"ldaps://{target_ip}"
+        root_out = os.path.join(ad_dir, f"ldap_rootdse_{target_name}.txt")
+        stdout, _ = run_command(
+            ["ldapsearch", "-x", "-H", ldap_url, "-s", "base", "namingcontexts"],
+            root_out,
+        )
+        if stdout:
+            m_dc = re.search(r"defaultNamingContext:\s*(.+)", stdout, re.I) or re.search(r"namingContexts:\s*(DC=.+)", stdout, re.I)
+            if m_dc:
+                base_dn = m_dc.group(1).strip()
+                dom_from_dn = ".".join(re.findall(r"DC=([^,\s]+)", base_dn, re.I))
+                if dom_from_dn and not ad_summary["domain"]:
+                    ad_summary["domain"] = dom_from_dn
+                run_command(
+                    ["ldapsearch", "-x", "-H", ldap_url, "-b", base_dn],
+                    os.path.join(ad_dir, f"ldap_base_{target_name}.txt"),
+                )
+
+    # 3. Read-only DNS AXFR zone transfer attempt if DNS (53) is open and a domain is known
+    cand_domains = list(dict.fromkeys([d for d in ([ad_summary["domain"]] + list(detected_domains or [])) if d]))
+    if "53" in port_set and cand_domains and shutil.which("dig"):
+        print_header(f"Attempting Read-Only DNS Zone Transfer (AXFR) on {target_ip}")
+        for dom in cand_domains[:3]:
+            safe_dom = re.sub(r"[^A-Za-z0-9_.-]", "_", dom)
+            run_command(["dig", "axfr", f"@{target_ip}", dom], os.path.join(ad_dir, f"dig_axfr_{safe_dom}_{target_name}.txt"))
+
+    return ad_summary
+
+
+def snmp_enum_scan(target_ip, target_name, scans_dir):
+    """OSCP-safe read-only SNMP walk on port 161/udp (community 'public')."""
+    if not shutil.which("snmpwalk"):
+        print_warning("snmpwalk not found on PATH; skipping SNMP enumeration.")
+        return
+    print_header(f"Starting SNMPv2c Walk (public) on {target_ip}")
+    snmp_dir = os.path.join(scans_dir, "snmp")
+    create_dir(snmp_dir)
+    out_file = os.path.join(snmp_dir, f"snmpwalk_public_{target_name}.txt")
+    run_command(["snmpwalk", "-v2c", "-c", "public", target_ip], out_file)
+
+
+def nfs_enum_scan(target_ip, target_name, scans_dir):
+    """OSCP-safe read-only NFS export listing via showmount -e."""
+    if not shutil.which("showmount"):
+        print_warning("showmount not found on PATH; skipping NFS export check.")
+        return
+    print_header(f"Starting NFS Export Check (showmount -e) on {target_ip}")
+    nfs_dir = os.path.join(scans_dir, "nfs")
+    create_dir(nfs_dir)
+    run_command(["showmount", "-e", target_ip], os.path.join(nfs_dir, f"showmount_{target_name}.txt"))
+
+
+def write_markdown_summary(
+    base_dir, target_ip, target_name, hostname, os_type,
+    open_tcp_ports, open_udp_ports, nmap_deep_scan_output,
+    web_services, detected_vhosts, ad_summary, ferox_tasks,
+):
+    """Generate an Obsidian/CherryTree-ready Markdown triage sheet (`summary_<target>.md`)."""
+    summary_path = os.path.join(base_dir, f"summary_{target_name}.md")
+    port_lines = []
+    if nmap_deep_scan_output:
+        for line in nmap_deep_scan_output.splitlines():
+            if re.match(r"^\d+/(tcp|udp)\s+open", line):
+                port_lines.append(line.strip())
+
+    # Collect notable Feroxbuster URLs (200/301/302/401/403)
+    ferox_highlights = []
+    for task in ferox_tasks or []:
+        sum_file = os.path.join(
+            task["scans_dir"], task["protocol"],
+            f"ferox_url_status_summary_{task['protocol']}_{task['port']}_{task['target_name']}.txt",
+        )
+        if os.path.isfile(sum_file):
+            try:
+                with open(sum_file, "r", encoding="utf-8", errors="ignore") as sf:
+                    for line in sf:
+                        m = re.match(r"^(https?://\S+)\s+(\d{3})$", line.strip())
+                        if m and m.group(2) in ("200", "204", "301", "302", "307", "401", "403"):
+                            ferox_highlights.append((m.group(2), m.group(1)))
+            except Exception:
+                pass
+
+    lines = [
+        f"# OSCP Enumeration Summary — {target_name} ({target_ip})",
+        "",
+        f"- **Timestamp:** `{datetime.now().isoformat(timespec='seconds')}`",
+        f"- **Target IP:** `{target_ip}` | **Hostname:** `{hostname}` | **Inferred OS:** `{os_type}`",
+        f"- **Open TCP Ports:** `{', '.join(open_tcp_ports) if open_tcp_ports else 'none'}`",
+        f"- **Confirmed Open UDP Ports:** `{', '.join(open_udp_ports) if open_udp_ports else 'none'}`",
+    ]
+    if ad_summary and (ad_summary.get("domain") or ad_summary.get("signing")):
+        lines.append(f"- **AD / SMB:** Domain=`{ad_summary.get('domain') or 'unknown'}` | Signing=`{ad_summary.get('signing') or 'unknown'}`")
+    if detected_vhosts:
+        lines.extend([
+            "",
+            "## Detected Virtual Hosts / Domains",
+            "```bash",
+            f"echo '{target_ip} {' '.join(detected_vhosts)}' | sudo tee -a /etc/hosts",
+            "```",
+        ])
+
+    lines.extend(["", "## Open Services (Nmap Deep Scan)", "```text"])
+    lines.extend(port_lines if port_lines else ["(No service lines captured)"])
+    lines.append("```")
+
+    if ferox_highlights:
+        lines.extend(["", "## Feroxbuster Highlights (200 / 301 / 302 / 401 / 403)"])
+        for code, url in ferox_highlights[:40]:
+            lines.append(f"- `[{code}]` {url}")
+
+    # Copy-paste OSCP next-step commands tailored to discovered services
+    next_cmds = []
+    port_set = {str(p) for p in open_tcp_ports}
+    if web_services:
+        first_port, first_info = next(iter(web_services.items()))
+        vhost_host = detected_vhosts[0] if detected_vhosts else hostname
+        next_cmds.append(f"# VHost fuzzing\nffuf -u {first_info['protocol']}://{target_ip}:{first_port} -H 'Host: FUZZ.{vhost_host}' -w /usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt -fs <BASELINE_SIZE>")
+    if "445" in port_set or "139" in port_set:
+        next_cmds.append(f"# Interactive SMB share check\nsmbclient -L //{target_ip} -N")
+    if "5985" in port_set or "5986" in port_set:
+        next_cmds.append(f"# WinRM shell (once credentials obtained)\nevil-winrm -i {target_ip} -u <USER> -p <PASS>")
+    if "161" in {str(p) for p in (open_udp_ports or [])}:
+        next_cmds.append(f"# Deeper SNMP MIB walk\nsnmpwalk -v2c -c public {target_ip} NET-SNMP-EXTEND-MIB::nsExtendOutputFull")
+    if "2049" in port_set:
+        next_cmds.append(f"# Mount exported NFS share (read-only)\nsudo mount -t nfs -o nolock,ro {target_ip}:<EXPORT> /mnt/nfs")
+    next_cmds.append("# Local exploit search against discovered service versions\nsearchsploit <product> <version>")
+
+    lines.extend(["", "## Suggested OSCP Follow-Up Commands", "```bash", "\n\n".join(next_cmds), "```", ""])
+    with open(summary_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    print_success(f"Markdown triage summary saved: {summary_path}")
+    return summary_path
 
 
 def clone_ftp_scan(target_ip, target_name, scans_dir):
@@ -772,12 +1132,13 @@ def clone_ftp_scan(target_ip, target_name, scans_dir):
 
 # --- Main Function ---
 def main():
-    parser = argparse.ArgumentParser(description="Python Enumeration Script inspired by PortCartographer.")
+    parser = argparse.ArgumentParser(description="OSCP-Safe Python Enumeration Script (PortCartographer).")
     parser.add_argument("target_ip", help="IP address of the target.")
     parser.add_argument("target_name", help="Target name, a directory will be created using this.")
     parser.add_argument("-H", "--hostname", help="Specify hostname (FQDN). If not provided, target_ip is used as hostname.", default=None)
-    parser.add_argument("-O", "--os", choices=["Linux", "Windows", "Unknown"], default="Unknown", help="Specify OS type for Feroxbuster wordlists.")
-    parser.add_argument("--nmap-ports", default=NMAP_QUICK_SCAN_PORTS_ARG, help=f"Nmap port argument for initial quick scan (e.g., '-p80,443', '--top-ports 100'). Default: '{NMAP_QUICK_SCAN_PORTS_ARG}'")
+    parser.add_argument("-O", "--os", choices=["Auto", "Linux", "Windows", "Unknown"], default="Auto", help="Specify OS type for Feroxbuster wordlists (Auto infers Linux/Windows from Nmap -A).")
+    parser.add_argument("--nmap-ports", default=None, help=f"Port argument for initial RustScan quick scan (e.g., '-p80,443', '-r1-1000', '--top'). Default: '{NMAP_QUICK_SCAN_PORTS_ARG}'. Providing this flag skips the interactive prompt.")
+    parser.add_argument("-y", "--non-interactive", action="store_true", help="Skip interactive prompts (ideal for launching multiple targets in parallel).")
     parser.add_argument("--wpscan-api-token", default=WPSCAN_API_TOKEN, help="WPScan API token from wpscan.com for vulnerability data.")
     parser.add_argument("--seclists-root", default=SECLISTS_ROOT, help=f"Base directory of the SecLists repo (wordlist filenames are relative to this). Default: '{SECLISTS_ROOT}'")
 
@@ -788,7 +1149,7 @@ def main():
     args.seclists_root = os.path.abspath(args.seclists_root)
     hostname = args.hostname if args.hostname else target_ip
     os_type = args.os
-    wpscan_api_token = args.wpscan_api_token 
+    wpscan_api_token = args.wpscan_api_token
 
     print_header(f"Starting Enumeration for Target: {target_ip} (Name: {target_name}, Hostname: {hostname})")
 
@@ -798,62 +1159,60 @@ def main():
         print_warning(f"Directory '{base_dir}' already exists. Results may be overwritten or appended.")
     create_dir(base_dir)
     create_dir(scans_dir)
-    
+
     with open(os.path.join(base_dir, f"notes_{target_name}.txt"), "a") as f:
         f.write(f"Enumeration started: {datetime.now().isoformat()}\n")
         f.write(f"Target IP: {target_ip}\n")
         f.write(f"Target Name: {target_name}\n")
         f.write(f"Hostname: {hostname}\n")
-        f.write(f"Assumed OS for Feroxbuster: {os_type}\n\n")
+        f.write(f"Requested OS for Feroxbuster: {os_type}\n\n")
 
-    # Determine ports for the initial RustScan quick scan (interactive prompt)
-    nmap_ports_default_for_prompt = args.nmap_ports 
-    prompt_message = (
-        f"Enter port argument for initial RustScan quick scan (e.g., '-p80,443', '-r1-1000', '--top' for top 1000 ports).\n"
-        f"Default: [{nmap_ports_default_for_prompt}]: "
-    )
-    user_input_nmap_ports = input(prompt_message).strip()
-    
-    final_nmap_ports_to_use = user_input_nmap_ports if user_input_nmap_ports else nmap_ports_default_for_prompt
+    # Determine ports for the initial RustScan quick scan (skip prompt if --nmap-ports or -y was given)
+    if args.nmap_ports is not None:
+        final_nmap_ports_to_use = args.nmap_ports
+    elif args.non_interactive:
+        final_nmap_ports_to_use = NMAP_QUICK_SCAN_PORTS_ARG
+    else:
+        prompt_message = (
+            f"Enter port argument for initial RustScan quick scan (e.g., '-p80,443', '-r1-1000', '--top' for top 1000 ports).\n"
+            f"Default: [{NMAP_QUICK_SCAN_PORTS_ARG}]: "
+        )
+        user_input_nmap_ports = input(prompt_message).strip()
+        final_nmap_ports_to_use = user_input_nmap_ports if user_input_nmap_ports else NMAP_QUICK_SCAN_PORTS_ARG
 
     open_tcp_ports = rustscan_quick_scan(target_ip, target_name, scans_dir, final_nmap_ports_to_use)
-    
+
     if not open_tcp_ports:
-        print_error("No open TCP ports found by RustScan quick scan. Further TCP-based scans will be limited or skipped.")
-        nmap_udp_scan(target_ip, target_name, scans_dir) # Run UDP scan even if no TCP ports
+        print_error("No open TCP ports found by RustScan quick scan. Running fast UDP sweep anyway.")
+        open_udp_ports = nmap_udp_scan(target_ip, target_name, scans_dir)
+        if "161" in open_udp_ports:
+            snmp_enum_scan(target_ip, target_name, scans_dir)
+        write_markdown_summary(
+            base_dir, target_ip, target_name, hostname, os_type,
+            [], open_udp_ports, "", {}, [], {}, [],
+        )
         print_header("Enumeration finished due to no open TCP ports.")
         return
 
     open_ports_str = ",".join(open_tcp_ports)
-    
     nmap_deep_scan_output = nmap_deep_scan(target_ip, target_name, open_ports_str, scans_dir)
-    nmap_scripts_scan(target_ip, target_name, open_ports_str, scans_dir)
-    
-    web_services_on_ports = identify_web_services(nmap_deep_scan_output)
-    
-    feroxbuster_tasks_to_prompt = [] 
 
+    if os_type == "Auto":
+        os_type = infer_os_from_nmap(nmap_deep_scan_output, open_tcp_ports)
+        print_info(f"Auto-inferred target OS for wordlists: {os_type}")
+
+    web_services_on_ports = identify_web_services(nmap_deep_scan_output)
+    detected_vhosts = detect_vhosts(web_services_on_ports, target_ip, hostname, nmap_deep_scan_output)
+
+    # Prepare & launch Feroxbuster in tmux IMMEDIATELY so it runs in parallel with NSE, Nikto, SMB/AD, and UDP!
+    feroxbuster_tasks_to_prompt = []
+    feroxbuster_session = None
     if web_services_on_ports:
-        print_header("Starting Initial Web Application Scans (excluding Feroxbuster)")
+        wordlist, extensions = feroxbuster_wordlist(args.seclists_root, os_type)
         for port, service_info in web_services_on_ports.items():
             protocol = service_info["protocol"]
-            print_info(f"Targeting web service on port {port} ({protocol}) - {service_info['service_details']}")
-            
-            web_protocol_scans_dir = os.path.join(scans_dir, protocol) 
+            web_protocol_scans_dir = os.path.join(scans_dir, protocol)
             create_dir(web_protocol_scans_dir)
-
-            hakrawler_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
-            nikto_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
-            robots_txt_scan(protocol, hostname, port, target_name, web_protocol_scans_dir) 
-            
-            whatweb_output_file_path = whatweb_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
-            if whatweb_output_file_path: 
-                 check_wordpress_and_run_wpscan(whatweb_output_file_path, protocol, hostname, port, target_name, web_protocol_scans_dir, wpscan_api_token)
-            
-            wpprobe_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
-            
-            wordlist, extensions = feroxbuster_wordlist(args.seclists_root, os_type)
-
             if not os.path.exists(wordlist):
                 print_error(f"Feroxbuster wordlist not found: {wordlist}. Skipping Feroxbuster for {protocol}://{hostname}:{port}.")
             else:
@@ -862,7 +1221,7 @@ def main():
                 ferox_command_str = (
                     f"feroxbuster -u {protocol}://{hostname}:{port} -w {wordlist} -x {extensions} "
                     f"-t {FEROXBUSTER_THREADS} -k --dont-scan '/(js|css|images|img|icons)' "
-                    f"--filter-status 404 --extract-links --scan-dir-listings -o {ferox_output_filepath}" 
+                    f"--filter-status 404 --extract-links --scan-dir-listings -o {ferox_output_filepath}"
                 )
                 feroxbuster_tasks_to_prompt.append({
                     'command_str': ferox_command_str,
@@ -871,63 +1230,96 @@ def main():
                     'host': hostname,
                     'port': port,
                     'target_name': target_name,
-                    'scans_dir': scans_dir 
+                    'scans_dir': scans_dir,
                 })
+
+    if feroxbuster_tasks_to_prompt:
+        feroxbuster_session = run_feroxbuster_tasks_in_tmux(feroxbuster_tasks_to_prompt, target_name)
+
+    # Run targeted OSCP-safe NSE scripts (runs while Feroxbuster is already in flight!)
+    nmap_scripts_scan(
+        target_ip, target_name, open_ports_str, scans_dir,
+        nmap_deep_scan_output=nmap_deep_scan_output, open_ports=open_tcp_ports,
+    )
+
+    if web_services_on_ports:
+        print_header("Starting Web Application Scans (running in parallel with tmux Feroxbuster)")
+        for port, service_info in web_services_on_ports.items():
+            protocol = service_info["protocol"]
+            print_info(f"Targeting web service on port {port} ({protocol}) - {service_info['service_details']}")
+
+            web_protocol_scans_dir = os.path.join(scans_dir, protocol)
+            create_dir(web_protocol_scans_dir)
+
+            hakrawler_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
+            nikto_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
+            robots_txt_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
+
+            whatweb_output_file_path = whatweb_scan(protocol, hostname, port, target_name, web_protocol_scans_dir)
+            if whatweb_output_file_path:
+                check_wordpress_and_run_wpscan(whatweb_output_file_path, protocol, hostname, port, target_name, web_protocol_scans_dir, wpscan_api_token)
     else:
         print_warning("No specific web services identified by Nmap. Skipping web application scans.")
 
-    # SMB related scans
-    smb_ports_to_scan = {'139', '445'} 
+    # SMB / AD / LDAP / DNS enumeration
+    smb_ports_to_scan = {'139', '445'}
     actual_smb_ports_found = [p for p in open_tcp_ports if p in smb_ports_to_scan]
 
     if actual_smb_ports_found:
-        print_info(f"SMB related port(s) found: {', '.join(actual_smb_ports_found)}. Running Enum4linux and SMBMap.")
-        enum4linux_scan(target_ip, target_name, scans_dir) 
+        print_info(f"SMB port(s) found: {', '.join(actual_smb_ports_found)}. Running enum4linux-ng/enum4linux and read-only SMBMap.")
+        enum4linux_scan(target_ip, target_name, scans_dir)
         for smb_port in actual_smb_ports_found:
             smbmap_scan(target_ip, target_name, scans_dir, smb_port)
     else:
-        print_info("No common SMB ports (139, 445) found in quick scan. Skipping Enum4linux and SMBMap.")
+        print_info("No common SMB ports (139, 445) found. Skipping SMB enumeration.")
 
+    ad_trigger_ports = {'53', '88', '139', '389', '445', '636', '3268'}
+    ad_summary = {}
+    if any(p in ad_trigger_ports for p in open_tcp_ports):
+        ad_summary = ad_enum_scan(target_ip, target_name, open_tcp_ports, scans_dir, detected_domains=detected_vhosts)
+
+    if '2049' in open_tcp_ports or '111' in open_tcp_ports:
+        nfs_enum_scan(target_ip, target_name, scans_dir)
 
     if '21' in open_tcp_ports:
         print_info("FTP port (21) found. Attempting anonymous FTP clone.")
         clone_ftp_scan(target_ip, target_name, scans_dir)
     else:
-        print_info("FTP port (21) not found in quick scan. Skipping FTP clone.")
+        print_info("FTP port (21) not found. Skipping FTP clone.")
 
-    # Launch Feroxbuster tasks automatically (tmux) or fall back to manual copy-paste.
-    feroxbuster_session = None
+    # Fast 2-stage UDP scan (runs while Feroxbuster finishes in tmux)
+    open_udp_ports = nmap_udp_scan(target_ip, target_name, scans_dir)
+    if "161" in open_udp_ports:
+        snmp_enum_scan(target_ip, target_name, scans_dir)
+
+    # Wait for Feroxbuster completion (or manual fallback if tmux unavailable) and process outputs
     if feroxbuster_tasks_to_prompt:
-        feroxbuster_session = run_feroxbuster_tasks_in_tmux(feroxbuster_tasks_to_prompt, target_name)
         if feroxbuster_session is None:
-            # tmux unavailable: show the commands for manual copy-paste.
             print_warning("\n--- FEROXBUSTER ACTION REQUIRED (manual) ---")
             print_info("tmux not available. Run the following Feroxbuster command(s) in SEPARATE terminal(s) or use feroxBuilder.py later:")
             for task in feroxbuster_tasks_to_prompt:
                 print(f"\n{TermColors.BOLD}{task['command_str']}{TermColors.ENDC}")
-                print_info(f"This command is configured to save its output to: {TermColors.UNDERLINE}{task['output_filepath']}{TermColors.ENDC}")
-            input(f"\n{TermColors.WARNING}Press Enter here AFTER all Feroxbuster commands have finished and their output files are saved.{TermColors.ENDC}")
+                print_info(f"Output file: {TermColors.UNDERLINE}{task['output_filepath']}{TermColors.ENDC}")
+            if not args.non_interactive:
+                input(f"\n{TermColors.WARNING}Press Enter here AFTER all Feroxbuster commands have finished and their output files are saved.{TermColors.ENDC}")
         else:
-            print_info("Waiting for Feroxbuster tasks to finish (auto-detected via tmux)...")
-    else:
-        print_info("No Feroxbuster tasks to run based on initial web service discovery.")
-
-    # Run Nmap UDP Scan (runs while Feroxbuster tasks are in flight)
-    nmap_udp_scan(target_ip, target_name, scans_dir)
-
-    # Wait for Feroxbuster completion (auto-detected when launched via tmux) and process outputs.
-    if feroxbuster_tasks_to_prompt:
-        if feroxbuster_session is not None:
+            print_info("Waiting for Feroxbuster tmux tasks to finish...")
             if wait_for_tmux_session(feroxbuster_session):
                 print_success("All Feroxbuster tasks finished.")
             else:
                 print_warning("Timed out waiting for Feroxbuster tasks; processing whatever output exists.")
         for task in feroxbuster_tasks_to_prompt:
             process_feroxbuster_output_and_verb_enum(
-                task['protocol'], task['host'], task['port'], task['target_name'], 
+                task['protocol'], task['host'], task['port'], task['target_name'],
                 task['scans_dir'], task['output_filepath']
             )
-    
+
+    write_markdown_summary(
+        base_dir, target_ip, target_name, hostname, os_type,
+        open_tcp_ports, open_udp_ports, nmap_deep_scan_output,
+        web_services_on_ports, detected_vhosts, ad_summary, feroxbuster_tasks_to_prompt,
+    )
+
     print_header(f"Enumeration for {target_name} completed!")
     print_info(f"All results saved in directory: {base_dir}")
 
